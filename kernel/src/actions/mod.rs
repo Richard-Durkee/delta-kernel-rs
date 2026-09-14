@@ -2,7 +2,7 @@
 //! specification](https://github.com/delta-io/delta/blob/master/PROTOCOL.md)
 
 use std::collections::HashMap;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 use delta_kernel_derive::{internal_api, IntoEngineData, ToSchema};
 use serde::{Deserialize, Serialize};
@@ -190,6 +190,21 @@ pub(crate) fn schema_contains_file_actions(schema: &SchemaRef) -> bool {
 /// schema in a top-level "add" struct.
 pub(crate) fn as_log_add_schema(add_schema: SchemaRef) -> SchemaRef {
     schema_ref! { nullable ADD_NAME: (add_schema) }
+}
+
+/// Schema for Cdc actions in the Delta log.
+/// Wraps the Cdc action schema in a top-level struct with "cdc" field name.
+#[internal_api]
+pub(crate) static LOG_CDC_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! { (&CDC_FIELD) };
+
+/// The engine-facing schema for cdc (`_change_data`) file metadata handed to
+/// [`Transaction::add_cdc_files`]: the same shape as the [`Cdc`] action.
+pub(crate) static BASE_CDC_FILES_SCHEMA: LazyLock<SchemaRef> =
+    LazyLock::new(|| Arc::new(Cdc::to_schema()));
+
+/// Nest a cdc action schema in an additional [`CDC_NAME`] struct (mirror of [`as_log_add_schema`]).
+pub(crate) fn as_log_cdc_schema(cdc_schema: SchemaRef) -> SchemaRef {
+    schema_ref! { nullable CDC_NAME: (cdc_schema) }
 }
 
 // Serde derives are needed for CRC file deserialization (see `crc::reader`).

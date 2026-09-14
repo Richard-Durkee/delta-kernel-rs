@@ -9,9 +9,10 @@ use delta_kernel_derive::internal_api;
 use tracing::{info, instrument};
 
 use crate::actions::{
-    as_log_add_schema, CommitInfo, DomainMetadata, Metadata, Protocol, SetTransaction,
-    LOG_METADATA_SCHEMA, LOG_PROTOCOL_SCHEMA, LOG_REMOVE_SCHEMA, LOG_TXN_SCHEMA, MAX_VALUES,
-    MIN_VALUES, NULL_COUNT, NUM_RECORDS, TIGHT_BOUNDS,
+    as_log_add_schema, as_log_cdc_schema, CommitInfo, DomainMetadata, Metadata, Protocol,
+    SetTransaction, BASE_CDC_FILES_SCHEMA, LOG_METADATA_SCHEMA, LOG_PROTOCOL_SCHEMA,
+    LOG_REMOVE_SCHEMA, LOG_TXN_SCHEMA, MAX_VALUES, MIN_VALUES, NULL_COUNT, NUM_RECORDS,
+    TIGHT_BOUNDS,
 };
 use crate::committer::{
     CommitMetadata, CommitProtocolMetadata, CommitResponse, CommitType, Committer,
@@ -220,6 +221,8 @@ pub struct Transaction<S = ExistingTable> {
     engine_commit_info: Option<(Box<dyn EngineData>, SchemaRef)>,
     add_files_metadata: Vec<Box<dyn EngineData>>,
     remove_files_metadata: Vec<FilteredEngineData>,
+    // Engine-supplied cdc (`_change_data`) file metadata, materialized into `cdc` actions at commit.
+    cdc_files_metadata: Vec<Box<dyn EngineData>>,
     // NB: hashmap would require either duplicating the appid or splitting SetTransaction
     // key/payload. HashSet requires Borrow<&str> with matching Eq, Ord, and Hash. Plus,
     // HashSet::insert drops the to-be-inserted value without returning the existing one, which
@@ -315,6 +318,43 @@ where
     }))
 }
 
+/// Builds the projection for converting cdc file metadata into commit-ready Cdc actions,
+/// forcing `dataChange` to false (cdc files never change table data).
+fn build_cdc_action_projection(input_schema: &StructType) -> DeltaResult<(SchemaRef, Expression)> {
+    let (output_schema, patch) = ProjectionStructPatchBuilder::new(input_schema)
+        .replace(
+            "dataChange",
+            StructField::not_null("dataChange", DataType::BOOLEAN),
+            lit(false),
+        )
+        .build()?;
+    let patch = Expression::struct_from([patch]);
+    Ok((output_schema, patch))
+}
+
+/// Transforms cdc file metadata into commit-ready `cdc` actions (mirror of [`build_add_actions`]).
+fn build_cdc_actions<'a, I, T>(
+    engine: &dyn Engine,
+    cdc_files_metadata: I,
+    input_schema: SchemaRef,
+) -> DeltaResult<impl Iterator<Item = DeltaResult<Box<dyn EngineData>>> + 'a>
+where
+    I: Iterator<Item = DeltaResult<T>> + Send + 'a,
+    T: Deref<Target = dyn EngineData> + Send + 'a,
+{
+    let evaluation_handler = engine.evaluation_handler();
+    let (output_schema, cdc_expr) = build_cdc_action_projection(&input_schema)?;
+    let cdc_expr = Arc::new(cdc_expr);
+    Ok(cdc_files_metadata.map(move |cdc_batch| {
+        let cdc_evaluator = evaluation_handler.new_expression_evaluator(
+            input_schema.clone(),
+            cdc_expr.clone(),
+            as_log_cdc_schema(output_schema.clone()).into(),
+        )?;
+        cdc_evaluator.evaluate(cdc_batch?.deref())
+    }))
+}
+
 // =============================================================================
 // Shared methods available on ALL transaction types
 // =============================================================================
@@ -400,6 +440,7 @@ impl<S> Transaction<S> {
             && !self.add_files_metadata.is_empty()
             && !self.remove_files_metadata.is_empty()
             && self.data_change
+            && self.cdc_files_metadata.is_empty()
         {
             let cdf_enabled = self
                 .effective_table_config
@@ -409,9 +450,9 @@ impl<S> Transaction<S> {
             require!(
                 !cdf_enabled,
                 Error::generic(
-                    "Cannot add and remove data in the same transaction when Change Data Feed is enabled (delta.enableChangeDataFeed = true). \
-                     This would require writing CDC files for DML operations, which is not yet supported. \
-                     Consider using separate transactions: one to add files, another to remove files."
+                    "Cannot add and remove data in the same transaction when Change Data Feed is enabled (delta.enableChangeDataFeed = true) \
+                     without supplying cdc files. The engine must record the change rows via `add_cdc_files` for DML operations, \
+                     or use separate transactions: one to add files, another to remove files."
                 )
             );
         }
@@ -472,6 +513,9 @@ impl<S> Transaction<S> {
         let remove_actions =
             self.generate_remove_actions(engine, self.remove_files_metadata.iter(), &[])?;
 
+        // Step 6b: Generate cdc (`_change_data`) actions from engine-supplied cdc file metadata.
+        let cdc_actions = self.generate_cdc(engine)?;
+
         // Build the action chain
         // For create-table: CommitInfo -> Protocol -> Metadata -> adds -> txns -> domain_metadata
         // -> removes For existing table: CommitInfo -> adds -> txns -> domain_metadata ->
@@ -480,6 +524,7 @@ impl<S> Transaction<S> {
             .chain(protocol_action.map(Ok))
             .chain(metadata_action.map(Ok))
             .chain(add_actions)
+            .chain(cdc_actions)
             .chain(set_transaction_actions)
             .chain(domain_metadata_actions);
 
@@ -1177,6 +1222,23 @@ impl<S: SupportsDataFiles> Transaction<S> {
     pub fn add_files(&mut self, add_metadata: Box<dyn EngineData>) {
         self.add_files_metadata.push(add_metadata);
     }
+
+    /// Add cdc (`_change_data`) files to include in this transaction, materialized into `cdc`
+    /// actions at commit. Engines use this to record the change rows of a DML operation on a
+    /// Change-Data-Feed-enabled table. May be called multiple times.
+    ///
+    /// The expected schema for `cdc_metadata` is given by [`Transaction::cdc_files_schema`]. The
+    /// `dataChange` field is forced to `false` (cdc files never change table data).
+    pub fn add_cdc_files(&mut self, cdc_metadata: Box<dyn EngineData>) {
+        self.cdc_files_metadata.push(cdc_metadata);
+    }
+
+    /// The expected schema for cdc file metadata passed to [`add_cdc_files`].
+    ///
+    /// [`add_cdc_files`]: crate::transaction::Transaction::add_cdc_files
+    pub fn cdc_files_schema(&self) -> &'static SchemaRef {
+        &BASE_CDC_FILES_SCHEMA
+    }
 }
 
 // =============================================================================
@@ -1229,6 +1291,20 @@ impl<S> Transaction<S> {
             }
         }
         Ok(())
+    }
+
+    /// Generates `cdc` actions from engine-supplied cdc file metadata for a commit.
+    #[instrument(name = "txn.gen_cdc", skip_all, err)]
+    fn generate_cdc<'a>(&'a self, engine: &dyn Engine) -> DeltaResult<EngineDataResultIterator<'a>> {
+        if self.cdc_files_metadata.is_empty() {
+            return Ok(Box::new(iter::empty()));
+        }
+        let cdc_actions = build_cdc_actions(
+            engine,
+            self.cdc_files_metadata.iter().map(|c| Ok(c.deref())),
+            BASE_CDC_FILES_SCHEMA.clone(),
+        )?;
+        Ok(Box::new(cdc_actions))
     }
 
     /// Generates add actions and row tracking domain metadata for a commit.

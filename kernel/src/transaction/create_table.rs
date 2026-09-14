@@ -163,6 +163,7 @@ impl CreateTableTransaction {
             operation: Some("CREATE TABLE".to_string()),
             engine_info: Some(engine_info),
             add_files_metadata: vec![],
+            cdc_files_metadata: vec![],
             remove_files_metadata: vec![],
             set_transactions: vec![],
             commit_timestamp: current_time_ms()?,

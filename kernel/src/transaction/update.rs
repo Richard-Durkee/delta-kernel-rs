@@ -97,6 +97,7 @@ impl Transaction {
             operation: None,
             engine_info: None,
             add_files_metadata: vec![],
+            cdc_files_metadata: vec![],
             remove_files_metadata: vec![],
             set_transactions: vec![],
             commit_timestamp,

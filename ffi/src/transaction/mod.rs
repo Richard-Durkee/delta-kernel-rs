@@ -292,6 +292,22 @@ pub unsafe extern "C" fn add_files(
     txn.add_files(write_metadata);
 }
 
+/// Add cdc (`_change_data`) file metadata to the transaction, materialized into `cdc` actions at
+/// commit. Used for DML on Change-Data-Feed-enabled tables.
+///
+/// # Safety
+///
+/// Caller is responsible for passing a valid handle. Consumes cdc_metadata.
+#[no_mangle]
+pub unsafe extern "C" fn add_cdc_files(
+    mut txn: Handle<ExclusiveTransaction>,
+    cdc_metadata: Handle<ExclusiveEngineData>,
+) {
+    let txn = unsafe { txn.as_mut() };
+    let cdc_metadata = unsafe { cdc_metadata.into_inner() };
+    txn.add_cdc_files(cdc_metadata);
+}
+
 /// Mark the transaction as having data changes or not (these are recorded at the file level).
 ///
 /// # Safety
