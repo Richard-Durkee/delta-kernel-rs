@@ -29,8 +29,9 @@ use crate::schema::generated_column::collect_generated_columns;
 pub(crate) use crate::schema::variant_utils::validate_variant_type_feature_support;
 use crate::schema::void_utils::strip_void_from_schema;
 use crate::schema::{
-    ColumnMetadataKey, DataType, GeneratedColumn, MakePhysical, SchemaRef, StructField, StructType,
-    is_null_count_only_file_sub_field, schema_has_invariants, validate_column_defaults_metadata,
+    ColumnMetadataKey, DataType, GeneratedColumn, MakePhysical, MetadataValue, SchemaRef,
+    StructField, StructType, is_null_count_only_file_sub_field, schema_has_invariants,
+    validate_column_defaults_metadata,
 };
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::table_features::V4_VALIDATOR;
@@ -232,6 +233,36 @@ pub(crate) enum InCommitTimestampEnablement {
         /// with ICT enabled from the beginning (no enablement properties needed).
         enablement: Option<(Version, i64)>,
     },
+}
+
+/// Whether `field` records a type change from FLOAT in its `delta.typeChanges` metadata.
+///
+/// Files written before a FLOAT -> DOUBLE widening carry FLOAT min/max stats. Writers serialize a
+/// FLOAT stat as the shortest decimal that round-trips the f32 value, e.g. `0.1` for the f32 value
+/// 0.100000001490116... Parsed as a DOUBLE, that stat is below (or for other values above) the
+/// value the file actually holds, so pruning on it can drop matching rows. Kernel cannot tell which
+/// files predate the change, so such a column is left out of data skipping altogether.
+///
+/// The other widenings the protocol allows (integer, decimal, integer to DOUBLE and DATE to
+/// TIMESTAMP_NTZ) parse exactly under the wider type and keep their stats. Changes with a
+/// `fieldPath` apply to map keys/values or array elements, which have no min/max stats. Malformed
+/// metadata is treated as a FLOAT change, since giving up pruning is always safe.
+fn has_float_to_double_type_change(field: &StructField) -> bool {
+    let Some(type_changes) = field
+        .metadata()
+        .get(ColumnMetadataKey::TypeChanges.as_ref())
+    else {
+        return false;
+    };
+    let MetadataValue::Other(serde_json::Value::Array(changes)) = type_changes else {
+        return true;
+    };
+    changes.iter().any(
+        |change| match change.get("fromType").and_then(serde_json::Value::as_str) {
+            Some(from_type) => from_type == "float" && change.get("fieldPath").is_none(),
+            None => true,
+        },
+    )
 }
 
 /// Utility function to strip field metadata from stats schemas. This metadata describes logical
@@ -743,9 +774,16 @@ impl TableConfiguration {
                     })
             })
         };
+        // Stats written before a FLOAT -> DOUBLE widening are not exact under the new type.
+        let has_inexact_widened_stats = |col: &ColumnName| {
+            schema.fields_of_path(col).is_ok_and(|path| {
+                path.last()
+                    .is_some_and(|leaf| has_float_to_double_type_change(leaf))
+            })
+        };
         self.physical_stats_column_names(required_columns)
             .into_iter()
-            .filter(|col| !lacks_min_max_of_its_type(col))
+            .filter(|col| !lacks_min_max_of_its_type(col) && !has_inexact_widened_stats(col))
             .collect()
     }
 

@@ -1636,3 +1636,116 @@ fn remove_file_action(path: &str) -> serde_json::Result<Value> {
         },
     })
 }
+
+// === Type widening ===
+//
+// A file written while `x` was FLOAT carries JSON stats in FLOAT precision. Spark writes the
+// shortest decimal that round-trips the f32 value, so the f32 value 0.1 (exactly
+// 0.100000001490116...) is written as `0.1`. After `x` widens to DOUBLE, that JSON parses as the
+// double 0.1, which is smaller than the value actually stored in the file. Using it as the max
+// stat would prune the file for `x > 0.1` although the file has a matching row
+// (duckdb/duckdb-delta#443).
+
+/// Builds a `typeWidening` table in a temp dir. v0 creates the table with `x` and `z` FLOAT, `i`
+/// INTEGER and `y` DOUBLE, and adds `file_a.parquet` with stats `x = 0.1`, `z = 0.7`, `i = 3` and
+/// `y = 0.1`. v1 widens `x` and `z` to DOUBLE and `i` to LONG, recording each change in
+/// `delta.typeChanges`. The f32 value 0.1 is above the double 0.1 and the f32 value 0.7 is below
+/// the double 0.7, so the widened max of `x` and the widened min of `z` are both off.
+async fn build_widened_float_table()
+-> Result<(tempfile::TempDir, String, Arc<TestEngine>), Box<dyn std::error::Error>> {
+    let (tmp_dir, table_path, engine) = test_table_setup_mt()?;
+    let store: Arc<delta_kernel::object_store::DynObjectStore> = Arc::new(LocalFileSystem::new());
+    let table_url = Url::from_directory_path(&table_path)
+        .map_err(|_| "table_path should be a valid file URL")?
+        .to_string();
+
+    let schema = |widened: bool| {
+        let field = |name: &str, ty: &str, change: Option<(&str, &str)>| {
+            let metadata = match change {
+                Some((from, to)) => {
+                    json!({"delta.typeChanges": [{"fromType": from, "toType": to}]})
+                }
+                None => json!({}),
+            };
+            json!({"name": name, "type": ty, "nullable": true, "metadata": metadata})
+        };
+        let fields = if widened {
+            vec![
+                field("x", "double", Some(("float", "double"))),
+                field("z", "double", Some(("float", "double"))),
+                field("i", "long", Some(("integer", "long"))),
+                field("y", "double", None),
+            ]
+        } else {
+            vec![
+                field("x", "float", None),
+                field("z", "float", None),
+                field("i", "integer", None),
+                field("y", "double", None),
+            ]
+        };
+        json!({"type": "struct", "fields": fields}).to_string()
+    };
+    let metadata = |schema_string: String| {
+        json!({
+            "metaData": {
+                "id": "type-widening-stats",
+                "format": {"provider": "parquet", "options": {}},
+                "schemaString": schema_string,
+                "partitionColumns": [],
+                "configuration": {"delta.enableTypeWidening": "true"},
+            },
+        })
+        .to_string()
+    };
+    let protocol = json!({
+        "protocol": {
+            "minReaderVersion": 3,
+            "minWriterVersion": 7,
+            "readerFeatures": ["typeWidening"],
+            "writerFeatures": ["typeWidening"],
+        },
+    });
+    let stats = r#"{"numRecords":1,"minValues":{"x":0.1,"z":0.7,"i":3,"y":0.1},"maxValues":{"x":0.1,"z":0.7,"i":3,"y":0.1},"nullCount":{"x":0,"z":0,"i":0,"y":0}}"#;
+    let add = json!({
+        "add": {
+            "path": "file_a.parquet",
+            "partitionValues": {},
+            "size": 1024,
+            "modificationTime": 1700000000000i64,
+            "dataChange": true,
+            "stats": stats,
+        },
+    });
+    add_commit(
+        &table_url,
+        store.as_ref(),
+        0,
+        format!("{protocol}\n{}\n{add}", metadata(schema(false))),
+    )
+    .await?;
+    add_commit(&table_url, store.as_ref(), 1, metadata(schema(true))).await?;
+    Ok((tmp_dir, table_path, engine))
+}
+
+/// FLOAT stats of a column widened to DOUBLE are not exact under the DOUBLE type, so they must not
+/// prune. INTEGER stats of a column widened to LONG are exact and still prune, and so do stats of
+/// a column that never changed type.
+#[rstest]
+#[case::widened_float_max_keeps_file(Pred::gt(col!("x"), Expr::literal(0.1f64)), 1)]
+#[case::widened_float_min_keeps_file(Pred::lt(col!("z"), Expr::literal(0.7f64)), 1)]
+#[case::widened_integer_still_prunes(Pred::gt(col!("i"), Expr::literal(3i64)), 0)]
+#[case::unchanged_double_still_prunes(Pred::gt(col!("y"), Expr::literal(0.1f64)), 0)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn float_to_double_widening_ignores_float_min_max(
+    #[case] predicate: Pred,
+    #[case] expected_files: usize,
+    #[values(false, true)] use_parallel: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (_tmp_dir, table_path, engine) = build_widened_float_table().await?;
+    assert_eq!(
+        surviving_files(&table_path, engine, Arc::new(predicate), use_parallel)?,
+        expected_files
+    );
+    Ok(())
+}
