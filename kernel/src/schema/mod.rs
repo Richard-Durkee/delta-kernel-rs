@@ -2218,6 +2218,14 @@ impl PrimitiveType {
         target: &Self,
         kind: CheckpointFieldKind,
     ) -> bool {
+        // A FLOAT partition value read as DOUBLE is the f32 value, not the DOUBLE parsed from the
+        // partition string that rows get, so a column widened from FLOAT to DOUBLE must fall back
+        // to the string map.
+        if kind == CheckpointFieldKind::PartitionValues
+            && matches!((self, target), (Self::Float, Self::Double))
+        {
+            return false;
+        }
         self == target
             || self.can_widen_to(target)
             || self.is_checkpoint_cast_compatible(target, kind)

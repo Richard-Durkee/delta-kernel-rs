@@ -16,7 +16,7 @@ use delta_kernel_derive::internal_api;
 use tracing::warn;
 use url::Url;
 
-use crate::actions::{Metadata, NULL_COUNT, Protocol};
+use crate::actions::{MAX_VALUES, MIN_VALUES, Metadata, NULL_COUNT, Protocol};
 use crate::expressions::ColumnName;
 use crate::scan::column_lookup_error;
 use crate::scan::data_skipping::stats_schema::{
@@ -47,7 +47,7 @@ use crate::table_features::{
     validate_timestamp_ntz_feature_support,
 };
 use crate::table_properties::{COLUMN_MAPPING_MODE, TableProperties};
-use crate::transforms::SchemaTransform as _;
+use crate::transforms::{SchemaTransform, transform_output_type};
 use crate::utils::require;
 use crate::{DeltaError, Error, KernelError, KernelResult, Result, Version};
 
@@ -292,15 +292,47 @@ fn build_stats_schema_for_columns(
         #[cfg(feature = "geo-type-in-dev")]
         geometry_min_max,
     };
-    let required_columns = None;
-    let requested_columns = None;
-    let schema = Arc::new(expected_stats_schema(
-        data_schema,
-        &config,
-        required_columns,
-        requested_columns,
-    )?);
-    Ok(strip_metadata(schema))
+    let stats_schema = |data_schema: &StructType| {
+        let required_columns = None;
+        let requested_columns = None;
+        expected_stats_schema(data_schema, &config, required_columns, requested_columns)
+    };
+    let schema = stats_schema(data_schema)?;
+    // FLOAT stats written before a widening to DOUBLE are not exact as DOUBLE, so leave the
+    // widened columns out of `minValues` and `maxValues`. Their `nullCount` stays.
+    let schema = match DropFloatToDoubleWidenedFields.transform_struct(data_schema) {
+        Some(Cow::Borrowed(_)) => schema,
+        min_max_data_schema => {
+            let min_max_schema = min_max_data_schema
+                .map(|data_schema| stats_schema(&data_schema))
+                .transpose()?;
+            let fields = schema
+                .fields()
+                .filter_map(|field| match field.name().as_str() {
+                    MIN_VALUES | MAX_VALUES => min_max_schema
+                        .as_ref()
+                        .and_then(|min_max_schema| min_max_schema.field(field.name()))
+                        .cloned(),
+                    _ => Some(field.clone()),
+                });
+            StructType::try_new(fields)?
+        }
+    };
+    Ok(strip_metadata(Arc::new(schema)))
+}
+
+/// Drops every field, at any depth, whose type was widened from FLOAT to DOUBLE.
+struct DropFloatToDoubleWidenedFields;
+impl<'a> SchemaTransform<'a> for DropFloatToDoubleWidenedFields {
+    transform_output_type!(|'a, T| Option<Cow<'a, T>>);
+
+    fn transform_struct_field(&mut self, field: &'a StructField) -> Option<Cow<'a, StructField>> {
+        if has_float_to_double_type_change(field) {
+            None
+        } else {
+            self.recurse_into_struct_field(field)
+        }
+    }
 }
 
 fn validate_partition_columns(metadata: &Metadata, logical_schema: &StructType) -> Result<()> {
@@ -765,25 +797,23 @@ impl TableConfiguration {
         // TODO(#3608): track null-count eligibility apart from min/max, so `checksum` keeps
         // `IS NULL` skipping.
         let schema = self.physical_data_schema_without_partition_columns();
-        let lacks_min_max_of_its_type = |col: &ColumnName| {
-            schema.fields_of_path(col).is_ok_and(|path| {
-                is_null_count_only_file_sub_field(&path)
-                    && path.last().is_some_and(|leaf| {
-                        matches!(leaf.data_type(), DataType::Primitive(ptype)
-                            if is_skipping_eligible_datatype(ptype))
-                    })
-            })
-        };
-        // Stats written before a FLOAT -> DOUBLE widening are not exact under the new type.
-        let has_inexact_widened_stats = |col: &ColumnName| {
-            schema.fields_of_path(col).is_ok_and(|path| {
-                path.last()
-                    .is_some_and(|leaf| has_float_to_double_type_change(leaf))
-            })
+        let has_exact_min_max = |col: &ColumnName| {
+            let Ok(path) = schema.fields_of_path(col) else {
+                return true;
+            };
+            let Some(leaf) = path.last() else {
+                return true;
+            };
+            let lacks_min_max_of_its_type = is_null_count_only_file_sub_field(&path)
+                && matches!(leaf.data_type(), DataType::Primitive(ptype)
+                    if is_skipping_eligible_datatype(ptype));
+            // Stats written before a FLOAT -> DOUBLE widening are not exact under the new type.
+            // TODO(#3608): keep their `IS NULL` skipping, which only needs `nullCount`.
+            !lacks_min_max_of_its_type && !has_float_to_double_type_change(leaf)
         };
         self.physical_stats_column_names(required_columns)
             .into_iter()
-            .filter(|col| !lacks_min_max_of_its_type(col) && !has_inexact_widened_stats(col))
+            .filter(has_exact_min_max)
             .collect()
     }
 
@@ -1479,11 +1509,11 @@ mod test {
     use rstest::rstest;
 
     use super::{InCommitTimestampEnablement, StatsOutputSchemas, TableConfiguration};
-    use crate::actions::{MIN_VALUES, Metadata, Protocol};
+    use crate::actions::{MAX_VALUES, MIN_VALUES, Metadata, NULL_COUNT, Protocol};
     use crate::scan::state_info::StateInfo;
     use crate::scan::{PartitionValuesOptions, StatsOptions};
     use crate::schema::{
-        ColumnMetadataKey, ColumnName, DataType, MetadataValue, SchemaRef, StructField,
+        ColumnMetadataKey, ColumnName, DataType, MetadataValue, SchemaRef, StructField, StructType,
         column_name, schema, schema_ref,
     };
     use crate::table_features::{
@@ -3630,6 +3660,141 @@ mod test {
         expected.extend(["id".to_string(), "s.checksum".to_string()]);
         expected.sort();
         assert_eq!(columns, expected);
+    }
+
+    #[rstest]
+    #[case::float(MetadataValue::Other(serde_json::json!([{"fromType": "float", "toType": "double"}])), true)]
+    #[case::integer(MetadataValue::Other(serde_json::json!([{"fromType": "integer", "toType": "double"}])), false)]
+    #[case::array_element(
+        MetadataValue::Other(serde_json::json!([{"fromType": "float", "toType": "double", "fieldPath": "element"}])),
+        false
+    )]
+    #[case::mixed_paths_with_own_change(
+        MetadataValue::Other(serde_json::json!([
+            {"fromType": "float", "toType": "double", "fieldPath": "element"},
+            {"fromType": "float", "toType": "double"},
+        ])),
+        true
+    )]
+    #[case::mixed_paths_without_own_change(
+        MetadataValue::Other(serde_json::json!([
+            {"fromType": "float", "toType": "double", "fieldPath": "element"},
+            {"fromType": "integer", "toType": "double"},
+        ])),
+        false
+    )]
+    #[case::missing_from_type(MetadataValue::Other(serde_json::json!([{"toType": "double"}])), true)]
+    #[case::object_not_array(
+        MetadataValue::Other(serde_json::json!({"fromType": "float", "toType": "double"})),
+        true
+    )]
+    #[case::string_not_array(MetadataValue::String("float".to_string()), true)]
+    fn test_has_float_to_double_type_change(
+        #[case] type_changes: MetadataValue,
+        #[case] expected: bool,
+    ) {
+        let field = StructField::nullable("x", DataType::DOUBLE)
+            .with_metadata([(ColumnMetadataKey::TypeChanges.as_ref(), type_changes)]);
+        assert_eq!(super::has_float_to_double_type_change(&field), expected);
+        let unchanged = StructField::nullable("x", DataType::DOUBLE);
+        assert!(!super::has_float_to_double_type_change(&unchanged));
+    }
+
+    /// Stats output schemas keep `nullCount` for columns widened from FLOAT to DOUBLE but leave
+    /// them out of `minValues` and `maxValues`, at top level and nested, with and without column
+    /// mapping. A struct whose only leaf was widened drops out of the min/max schemas.
+    #[rstest]
+    fn test_stats_output_schemas_leave_out_min_max_of_widened_floats(
+        #[values(false, true)] column_mapping: bool,
+    ) {
+        let mut next_id = 0;
+        let mut field = |name: &str, data_type: DataType, widened: bool| {
+            next_id += 1;
+            let mut field = StructField::nullable(name, data_type);
+            if widened {
+                field = field.add_metadata([(
+                    ColumnMetadataKey::TypeChanges.as_ref(),
+                    MetadataValue::Other(serde_json::json!([
+                        {"fromType": "float", "toType": "double"}
+                    ])),
+                )]);
+            }
+            if column_mapping {
+                field = field.add_metadata([
+                    (
+                        ColumnMetadataKey::ColumnMappingId.as_ref(),
+                        MetadataValue::Number(next_id),
+                    ),
+                    (
+                        ColumnMetadataKey::ColumnMappingPhysicalName.as_ref(),
+                        MetadataValue::String(format!("col-{name}")),
+                    ),
+                ]);
+            }
+            field
+        };
+        let x = field("x", DataType::DOUBLE, true);
+        let y = field("y", DataType::DOUBLE, false);
+        let f = field("f", DataType::DOUBLE, true);
+        let s = field("s", StructType::new_unchecked([f]).into(), false);
+        let schema = Arc::new(StructType::new_unchecked([x, y, s]));
+        let mut builder = MockTableConfigurationBuilder::new().with_schema(schema);
+        if column_mapping {
+            builder = builder
+                .with_column_mapping(ColumnMappingMode::Name)
+                .with_protocol(MockProtocolBuilder::new().with_versions(2, 5).build());
+        }
+        let config = builder.build();
+        let leaf_names = |schema: &StructType, name: &str| -> Option<Vec<String>> {
+            let DataType::Struct(stats) = schema.field(name)?.data_type() else {
+                panic!("{name} should be a struct");
+            };
+            Some(stats.fields().map(|field| field.name().clone()).collect())
+        };
+        let names = |physical: bool, names: &[&str]| -> Vec<String> {
+            names
+                .iter()
+                .map(|name| match physical && column_mapping {
+                    true => format!("col-{name}"),
+                    false => name.to_string(),
+                })
+                .collect()
+        };
+
+        let schemas = config
+            .build_indexed_stats_output_schemas(
+                &[],
+                false,
+                #[cfg(feature = "geo-type-in-dev")]
+                false,
+            )
+            .unwrap()
+            .unwrap();
+        for (schema, physical) in [(&schemas.logical, false), (&schemas.physical, true)] {
+            assert_eq!(
+                leaf_names(schema, NULL_COUNT),
+                Some(names(physical, &["x", "y", "s"]))
+            );
+            for min_max in [MIN_VALUES, MAX_VALUES] {
+                assert_eq!(leaf_names(schema, min_max), Some(names(physical, &["y"])));
+            }
+        }
+
+        let selected = config
+            .build_selected_stats_output_schemas(
+                &[column_name!("x")],
+                false,
+                #[cfg(feature = "geo-type-in-dev")]
+                false,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            leaf_names(&selected.logical, NULL_COUNT),
+            Some(vec!["x".to_string()])
+        );
+        assert_eq!(leaf_names(&selected.logical, MIN_VALUES), None);
+        assert_eq!(leaf_names(&selected.logical, MAX_VALUES), None);
     }
 
     #[test]
